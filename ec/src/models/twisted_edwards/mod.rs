@@ -116,6 +116,11 @@ pub trait TECurveConfig: super::CurveConfig {
                 let (x, neg_x) = Affine::<Self>::get_xs_from_y_unchecked(y)
                     .ok_or(SerializationError::InvalidData)?;
                 if flags.is_negative() {
+                    // `x = 0` is always serialized with the positive flag, so
+                    // the negative flag is a second encoding of the same point.
+                    if neg_x.is_zero() {
+                        return Err(SerializationError::InvalidData);
+                    }
                     (neg_x, y)
                 } else {
                     (x, y)
