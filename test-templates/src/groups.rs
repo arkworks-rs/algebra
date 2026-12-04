@@ -400,6 +400,34 @@ macro_rules! __test_group {
             }
         }
 
+        // A compressed point with `x = 0` must only be accepted with the sign bit
+        // that `serialize_with_mode` writes, otherwise the identity has two encodings.
+        #[test]
+        fn test_te_canonical_zero_x_encoding() {
+            use ark_ec::models::twisted_edwards::TEFlags;
+
+            let id = <$group>::zero();
+            let mut canonical = Vec::new();
+            id.serialize_compressed(&mut canonical).unwrap();
+
+            let mut non_canonical = Vec::new();
+            BaseField::one()
+                .serialize_with_flags(&mut non_canonical, TEFlags::XIsNegative)
+                .unwrap();
+            assert_ne!(canonical, non_canonical);
+
+            for validate in [Validate::Yes, Validate::No] {
+                let back = <$group>::deserialize_with_mode(&canonical[..], Compress::Yes, validate)
+                    .unwrap();
+                assert_eq!(back, id);
+                assert!(
+                    <$group>::deserialize_with_mode(&non_canonical[..], Compress::Yes, validate)
+                        .is_err(),
+                    "accepted x = 0 with the negative sign bit set"
+                );
+            }
+        }
+
         #[test]
         fn test_montgomery_conversion_test()
         {
