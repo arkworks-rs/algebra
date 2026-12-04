@@ -180,6 +180,8 @@ impl<F: Field> MultilinearExtension<F> for SparseMultilinearExtension<F> {
                 let dst_entry = result.entry(new_idx).or_insert(F::zero());
                 *dst_entry += gz * src_entry.1;
             }
+            // Drop zero evaluations so a fully bound zero has an empty map.
+            result.retain(|_, value| !value.is_zero());
             last = result;
         }
         let evaluations = hashmap_to_treemap(&last);
@@ -404,7 +406,7 @@ mod tests {
         evaluations::multivariate::multilinear::MultilinearExtension, Polynomial,
         SparseMultilinearExtension,
     };
-    use ark_ff::{One, Zero};
+    use ark_ff::{Field, One, Zero};
     use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
     use ark_std::{ops::Neg, test_rng, vec, vec::*, UniformRand};
     use ark_test_curves::bls12_381::Fr;
@@ -492,6 +494,18 @@ mod tests {
 
         let x = Fr::rand(&mut rng);
         assert_eq!(poly2.evaluate(&[x].into()), x * ev3);
+    }
+
+    #[test]
+    fn fix_variables_cancellation_is_zero() {
+        let poly =
+            SparseMultilinearExtension::from_evaluations(1, &[(0, Fr::one()), (1, -Fr::one())]);
+        let half = Fr::from(2u64).inverse().unwrap();
+        let bound = poly.fix_variables(&[half]);
+
+        assert!(bound[0].is_zero());
+        assert!(bound.is_zero());
+        assert_eq!(bound, SparseMultilinearExtension::zero());
     }
 
     #[test]
