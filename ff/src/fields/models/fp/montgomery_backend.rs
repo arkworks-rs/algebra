@@ -238,9 +238,9 @@ pub trait MontConfig<const N: usize>: 'static + Sync + Send + Sized {
             *a = res;
 
             if Self::MODULUS_HAS_SPARE_BIT {
-                a.subtract_modulus_with_carry(carry);
-            } else {
                 a.subtract_modulus();
+            } else {
+                a.subtract_modulus_with_carry(carry);
             }
         }
     }
@@ -897,5 +897,77 @@ mod test {
 
         let sign_is_positive = sign != Sign::Minus;
         (sign_is_positive, limbs)
+    }
+    #[test]
+    fn test_default_mul_assign_full_width_carry() {
+        use crate::{BigInt as ArkBigInt, Fp256, MontBackend, MontConfig, PrimeField};
+
+        // secp256k1 base field prime p = 2^256 - 2^32 - 977 (MODULUS_HAS_SPARE_BIT == false)
+        // Implementing MontConfig directly exercises the default MontConfig::mul_assign.
+        struct Secp256k1FqDefault;
+        impl MontConfig<4> for Secp256k1FqDefault {
+            const MODULUS: ArkBigInt<4> = ArkBigInt::new([
+                0xfffffffefffffc2f,
+                0xffffffffffffffff,
+                0xffffffffffffffff,
+                0xffffffffffffffff,
+            ]);
+            const GENERATOR: Fp256<MontBackend<Self, 4>> =
+                Fp256::new_unchecked(ArkBigInt::new([3, 0, 0, 0]));
+            const TWO_ADIC_ROOT_OF_UNITY: Fp256<MontBackend<Self, 4>> =
+                Fp256::new_unchecked(ArkBigInt::new([1, 0, 0, 0]));
+        }
+
+        type Fq = Fp256<MontBackend<Secp256k1FqDefault, 4>>;
+        assert!(!Secp256k1FqDefault::MODULUS_HAS_SPARE_BIT);
+        assert!(!Secp256k1FqDefault::CAN_USE_NO_CARRY_MUL_OPT);
+
+        // Choose a = R^{-1} * (2^256 - 1) mod p -> raw Montgomery limb triggers carry=1, res < p
+        let mut a = Fq::from_bigint(ArkBigInt::new([
+            0xfffffffefffffc2e,
+            0xffffffffffffffff,
+            0xffffffffffffffff,
+            0xffffffffffffffff,
+        ]))
+        .unwrap(); // p - 1
+        let b = a; // (p - 1) * (p - 1) == 1 mod p
+        a *= b;
+        assert_eq!(a, Fq::from(1u64));
+
+        // Direct carry=1, res=0 witness: a_raw * b_raw * R^{-1} = 2^256 (mod p) = 2^32 + 977
+        let x = Fq::from_bigint(ArkBigInt::new([
+            0xfffffffefffffc2e,
+            0xffffffffffffffff,
+            0xffffffffffffffff,
+            0xffffffffffffffff,
+        ]))
+        .unwrap();
+        let y = Fq::from(2u64);
+        assert_eq!(x * y, Fq::from(0u64) - y);
+        // Check a product where raw Montgomery representation hits carry = 1 and res < p:
+        // R = 2^256 mod p = 4294968273; R * R mod p via default mul_assign
+        let r_elem = Fq::from(4294968273u64);
+        let expected = Fq::from(4294968273u128 * 4294968273u128);
+        assert_eq!(r_elem * r_elem, expected);
+        // Explicitly test (-1) * (-R) = R: raw limbs (p - 1) * (p - R)
+        let mut lhs = Fq::new_unchecked(ArkBigInt::new([
+            0xfffffffefffffc2e,
+            0xffffffffffffffff,
+            0xffffffffffffffff,
+            0xffffffffffffffff,
+        ]));
+        let rhs = Fq::new_unchecked(ArkBigInt::new([
+            0xfffffffefffffc2e,
+            0xffffffffffffffff,
+            0xffffffffffffffff,
+            0xffffffffffffffff,
+        ]));
+        let lhs_int: BigUint = lhs.into_bigint().into();
+        let rhs_int: BigUint = rhs.into_bigint().into();
+        let p_int: BigUint = Secp256k1FqDefault::MODULUS.into();
+        let expected_int = (lhs_int * rhs_int) % p_int;
+        lhs *= rhs;
+        let got_int: BigUint = lhs.into_bigint().into();
+        assert_eq!(got_int, expected_int);
     }
 }
