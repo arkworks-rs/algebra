@@ -77,13 +77,16 @@ macro_rules! impl_canonical_deserialize_seq {
         {
             #[inline]
             fn deserialize_with_mode<R: Read>(mut reader: R, compress: Compress, validate: Validate) -> Result<Self, SerializationError> {
-                let len = u64::deserialize_with_mode(&mut reader, compress, validate)?
+                let len: usize = u64::deserialize_with_mode(&mut reader, compress, validate)?
                     .try_into()
                     .map_err(|_| SerializationError::NotEnoughSpace)?;
 
-                let values = (0..len)
-                    .map(|_| T::deserialize_with_mode(&mut reader, compress, Validate::No))
-                    .collect::<Result<Self, SerializationError>>()?;
+                // `len` comes from untrusted input, so do not preallocate that many elements.
+                let mut values = Vec::with_capacity(len.min(1024));
+                for _ in 0..len {
+                    values.push(T::deserialize_with_mode(&mut reader, compress, Validate::No)?);
+                }
+                let values = Self::from_iter(values);
 
                 if validate == Validate::Yes {
                     T::batch_check(values.iter())?;
