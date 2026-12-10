@@ -55,6 +55,45 @@ impl CanonicalDeserialize for Dummy {
     }
 }
 
+#[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Debug, Hash)]
+struct ZeroByte;
+
+impl CanonicalSerialize for ZeroByte {
+    #[inline]
+    fn serialize_with_mode<W: Write>(
+        &self,
+        _writer: W,
+        _compress: Compress,
+    ) -> Result<(), SerializationError> {
+        Ok(())
+    }
+
+    #[inline]
+    fn serialized_size(&self, _compress: Compress) -> usize {
+        0
+    }
+}
+
+impl Valid for ZeroByte {
+    const TRIVIAL_CHECK: bool = true;
+
+    #[inline]
+    fn check(&self) -> Result<(), SerializationError> {
+        Ok(())
+    }
+}
+
+impl CanonicalDeserialize for ZeroByte {
+    #[inline]
+    fn deserialize_with_mode<R: Read>(
+        _reader: R,
+        _compress: Compress,
+        _validate: Validate,
+    ) -> Result<Self, SerializationError> {
+        Ok(Self)
+    }
+}
+
 fn test_serialize<T: PartialEq + core::fmt::Debug + CanonicalSerialize + CanonicalDeserialize>(
     data: T,
 ) {
@@ -171,6 +210,21 @@ fn test_array_bad_input() {
 fn test_vec() {
     test_serialize(vec![1u64, 2, 3, 4, 5]);
     test_serialize(Vec::<u64>::new());
+}
+
+#[test]
+fn test_vec_len_above_i32_max() {
+    let len = (i32::MAX as u64) + 1;
+    let serialized = len.to_le_bytes();
+    let deserialized = Vec::<ZeroByte>::deserialize_compressed(&serialized[..]).unwrap();
+    assert_eq!(deserialized.len() as u64, len);
+}
+
+#[test]
+fn test_vec_untrusted_len_does_not_preallocate() {
+    let serialized = u64::MAX.to_le_bytes();
+    let err = Vec::<u8>::deserialize_compressed(&serialized[..]).unwrap_err();
+    assert!(matches!(err, SerializationError::IoError(_)));
 }
 
 #[test]
