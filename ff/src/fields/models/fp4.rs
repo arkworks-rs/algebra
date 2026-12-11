@@ -1,7 +1,7 @@
 use super::quadratic_extension::{QuadExtConfig, QuadExtField};
 use crate::{
     fields::{Fp2, Fp2Config},
-    CyclotomicMultSubgroup, Zero,
+    CyclotomicMultSubgroup, Field, Zero,
 };
 use core::{marker::PhantomData, ops::Not};
 
@@ -71,5 +71,25 @@ impl<P: Fp4Config> CyclotomicMultSubgroup for Fp4<P> {
             self.conjugate_in_place();
             self
         })
+    }
+
+    fn cyclotomic_square_in_place(&mut self) -> &mut Self {
+        // An element `a + b*w` of the cyclotomic subgroup (of order `p^2 + 1`) has
+        // norm one, i.e. `a^2 - b^2 * NONRESIDUE = 1`. Hence
+        // `(a + b*w)^2 = (1 + 2 * b^2 * NONRESIDUE) + ((a + b)^2 - 1 - b^2 * NONRESIDUE - b^2) * w`,
+        // which costs two `Fp2` squarings instead of two `Fp2` multiplications.
+        let b2 = self.c1.square();
+        let mut b2_nr = b2;
+        P::mul_fp2_by_nonresidue_in_place(&mut b2_nr);
+        // a^2 = 1 + b^2 * NONRESIDUE
+        let a2 = b2_nr + Fp2::<P::Fp2Config>::ONE;
+        // c1 = (a + b)^2 - a^2 - b^2
+        self.c1 += &self.c0;
+        self.c1.square_in_place();
+        self.c1 -= &a2;
+        self.c1 -= &b2;
+        // c0 = a^2 + b^2 * NONRESIDUE
+        self.c0 = a2 + &b2_nr;
+        self
     }
 }
