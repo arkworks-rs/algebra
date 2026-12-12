@@ -1,6 +1,6 @@
 //! Work with sparse and dense polynomials.
 
-use core::cmp::min;
+use core::{cmp::min, fmt};
 
 use crate::{DenseUVPolynomial, EvaluationDomain, Evaluations, Polynomial};
 use ark_ff::{FftField, Field, Zero};
@@ -15,6 +15,29 @@ pub use sparse::SparsePolynomial;
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+
+fn fmt_polynomial<'a, F: Field>(
+    terms: impl Iterator<Item = (usize, &'a F)>,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    let mut first = true;
+    for (degree, coeff) in terms.filter(|(_, c)| !c.is_zero()) {
+        if !first {
+            writeln!(f, " +")?;
+        }
+        first = false;
+        write!(f, "{coeff:?}")?;
+        match degree {
+            0 => {},
+            1 => f.write_str(" * x")?,
+            _ => write!(f, " * x^{degree}")?,
+        }
+    }
+    if first {
+        f.write_str("0")?;
+    }
+    Ok(())
+}
 
 /// Represents either a sparse polynomial or a dense one.
 #[derive(Clone)]

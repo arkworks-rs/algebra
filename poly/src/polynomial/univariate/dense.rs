@@ -263,16 +263,7 @@ impl<F: FftField> DensePolynomial<F> {
 
 impl<F: Field> fmt::Debug for DensePolynomial<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        for (i, coeff) in self.coeffs.iter().enumerate().filter(|(_, c)| !c.is_zero()) {
-            if i == 0 {
-                write!(f, "\n{coeff:?}")?;
-            } else if i == 1 {
-                write!(f, " + \n{coeff:?} * x")?;
-            } else {
-                write!(f, " + \n{coeff:?} * x^{i}")?;
-            }
-        }
-        Ok(())
+        super::fmt_polynomial(self.coeffs.iter().enumerate(), f)
     }
 }
 
@@ -711,6 +702,27 @@ mod tests {
     use ark_ff::{One, UniformRand};
     use ark_std::{rand::Rng, test_rng};
     use ark_test_curves::bls12_381::Fr;
+
+    #[test]
+    fn debug_formats_nonzero_terms_only() {
+        let zero = Fr::zero();
+        let one = Fr::one();
+        for (coeffs, expected) in [
+            (vec![], "0".into()),
+            (vec![one], ark_std::format!("{one:?}")),
+            (vec![zero, one], ark_std::format!("{one:?} * x")),
+            (vec![zero, zero, one], ark_std::format!("{one:?} * x^2")),
+            (
+                vec![one, zero, one],
+                ark_std::format!("{one:?} +\n{one:?} * x^2"),
+            ),
+        ] {
+            let dense = DensePolynomial::<Fr>::from_coefficients_vec(coeffs);
+            let sparse = SparsePolynomial::<Fr>::from(dense.clone());
+            assert_eq!(ark_std::format!("{dense:?}"), expected);
+            assert_eq!(ark_std::format!("{sparse:?}"), expected);
+        }
+    }
 
     fn rand_sparse_poly<R: Rng>(degree: usize, rng: &mut R) -> SparsePolynomial<Fr> {
         // Initialize coeffs so that its guaranteed to have a x^{degree} term
