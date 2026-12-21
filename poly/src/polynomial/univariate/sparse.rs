@@ -654,7 +654,8 @@ mod tests {
         use ark_test_curves::bls12_381::Fr;
 
         // 1. SubAssign computes P - Q (not -P + Q)
-        let mut p = SparsePolynomial::from_coefficients_vec(vec![(0, Fr::from(1u64)), (1, Fr::from(2u64))]);
+        let mut p =
+            SparsePolynomial::from_coefficients_vec(vec![(0, Fr::from(1u64)), (1, Fr::from(2u64))]);
         let q = SparsePolynomial::from_coefficients_vec(vec![(1, Fr::from(1u64))]);
         p -= &q;
         assert_eq!(p.evaluate(&Fr::from(7u64)), Fr::from(8u64));
@@ -675,7 +676,7 @@ mod tests {
             vec![(1usize, Fr::from(3u64)), (1usize, Fr::from(5u64))],
             vec![(1usize, Fr::zero())],
         ] {
-            let mut bytes = Vec::new();
+            let mut bytes = ark_std::vec::Vec::new();
             bad.serialize_compressed(&mut bytes).unwrap();
             assert!(SparsePolynomial::<Fr>::deserialize_compressed(&bytes[..]).is_err());
             assert!(SparsePolynomial::<Fr>::deserialize_compressed_unchecked(&bytes[..]).is_ok());
