@@ -4,7 +4,9 @@ use crate::{
     DenseUVPolynomial, EvaluationDomain, Evaluations, GeneralEvaluationDomain, Polynomial,
 };
 use ark_ff::{FftField, Field, Zero};
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use ark_serialize::{
+    CanonicalDeserialize, CanonicalSerialize, Compress, Read, SerializationError, Valid, Validate,
+};
 use ark_std::{
     cfg_iter_mut, fmt,
     ops::{Add, AddAssign, Deref, DerefMut, Div, Mul, Neg, Sub, SubAssign},
@@ -19,10 +21,35 @@ use ark_std::cmp::max;
 use rayon::prelude::*;
 
 /// Stores a polynomial in coefficient form.
-#[derive(Clone, PartialEq, Eq, Hash, Default, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Default, CanonicalSerialize)]
 pub struct DensePolynomial<F: Field> {
     /// The coefficient of `x^i` is stored at location `i` in `self.coeffs`.
     pub coeffs: Vec<F>,
+}
+
+impl<F: Field> Valid for DensePolynomial<F> {
+    fn check(&self) -> Result<(), SerializationError> {
+        Valid::check(&self.coeffs)?;
+        if self.coeffs.last().is_some_and(|c| c.is_zero()) {
+            return Err(SerializationError::InvalidData);
+        }
+        Ok(())
+    }
+}
+
+impl<F: Field> CanonicalDeserialize for DensePolynomial<F> {
+    fn deserialize_with_mode<R: Read>(
+        mut reader: R,
+        compress: Compress,
+        validate: Validate,
+    ) -> Result<Self, SerializationError> {
+        let coeffs = Vec::<F>::deserialize_with_mode(&mut reader, compress, validate)?;
+        let poly = Self { coeffs };
+        if validate == Validate::Yes && poly.coeffs.last().is_some_and(|c| c.is_zero()) {
+            return Err(SerializationError::InvalidData);
+        }
+        Ok(poly)
+    }
 }
 
 impl<F: Field> Polynomial<F> for DensePolynomial<F> {
@@ -1482,5 +1509,18 @@ mod tests {
 
         // Ensure the polynomial is not zero (as it has non-zero coefficients)
         assert!(!poly1.is_zero());
+    }
+
+    #[test]
+    fn reject_trailing_zero_deserialization() {
+        use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+        use ark_test_curves::bls12_381::Fr;
+
+        for raw in [vec![Fr::zero()], vec![Fr::one(), Fr::zero()]] {
+            let mut bytes = Vec::new();
+            raw.serialize_compressed(&mut bytes).unwrap();
+            assert!(DensePolynomial::<Fr>::deserialize_compressed(&bytes[..]).is_err());
+            assert!(DensePolynomial::<Fr>::deserialize_compressed_unchecked(&bytes[..]).is_ok());
+        }
     }
 }
