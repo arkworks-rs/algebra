@@ -5,7 +5,9 @@ use crate::{
     DenseUVPolynomial, EvaluationDomain, Evaluations,
 };
 use ark_ff::{FftField, Field, Zero};
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use ark_serialize::{
+    CanonicalDeserialize, CanonicalSerialize, Compress, Read, SerializationError, Valid, Validate,
+};
 use ark_std::{
     cfg_iter_mut,
     cmp::Ordering,
@@ -20,12 +22,48 @@ use ark_std::{
 use rayon::prelude::*;
 
 /// Stores a sparse polynomial in coefficient form.
-#[derive(Clone, PartialEq, Eq, Hash, Default, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Default, CanonicalSerialize)]
 pub struct SparsePolynomial<F: Field> {
     /// The coefficient a_i of `x^i` is stored as (i, a_i) in `self.coeffs`.
     /// the entries in `self.coeffs` *must*  be sorted in increasing order of
     /// `i`.
     pub coeffs: Vec<(usize, F)>,
+}
+
+impl<F: Field> SparsePolynomial<F> {
+    fn check_canonical_coeffs(&self) -> Result<(), SerializationError> {
+        for (idx, (deg, coeff)) in self.coeffs.iter().enumerate() {
+            if coeff.is_zero() {
+                return Err(SerializationError::InvalidData);
+            }
+            if idx > 0 && self.coeffs[idx - 1].0 >= *deg {
+                return Err(SerializationError::InvalidData);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<F: Field> Valid for SparsePolynomial<F> {
+    fn check(&self) -> Result<(), SerializationError> {
+        Valid::check(&self.coeffs)?;
+        self.check_canonical_coeffs()
+    }
+}
+
+impl<F: Field> CanonicalDeserialize for SparsePolynomial<F> {
+    fn deserialize_with_mode<R: Read>(
+        mut reader: R,
+        compress: Compress,
+        validate: Validate,
+    ) -> Result<Self, SerializationError> {
+        let coeffs = Vec::<(usize, F)>::deserialize_with_mode(&mut reader, compress, validate)?;
+        let poly = Self { coeffs };
+        if validate == Validate::Yes {
+            poly.check_canonical_coeffs()?;
+        }
+        Ok(poly)
+    }
 }
 
 impl<F: Field> fmt::Debug for SparsePolynomial<F> {
@@ -172,12 +210,12 @@ impl<'a, F: Field> AddAssign<&'a Self> for SparsePolynomial<F> {
 }
 
 impl<'a, F: Field> AddAssign<(F, &'a Self)> for SparsePolynomial<F> {
-    // TODO: Reduce number of clones
     fn add_assign(&mut self, (f, other): (F, &'a Self)) {
-        self.coeffs = (self.clone() + other.clone()).coeffs;
-        for i in 0..self.coeffs.len() {
-            self.coeffs[i].1 *= f;
+        if f.is_zero() || other.is_zero() {
+            return;
         }
+        let scaled = other * f;
+        *self = &*self + &scaled;
     }
 }
 
@@ -194,11 +232,10 @@ impl<F: Field> Neg for SparsePolynomial<F> {
 }
 
 impl<'a, F: Field> SubAssign<&'a Self> for SparsePolynomial<F> {
-    // TODO: Reduce number of clones
     #[inline]
     fn sub_assign(&mut self, other: &'a Self) {
-        let self_copy = -self.clone();
-        self.coeffs = (self_copy + other.clone()).coeffs;
+        let neg_other = -other.clone();
+        *self = &*self + &neg_other;
     }
 }
 
@@ -607,6 +644,41 @@ mod tests {
                     domain_dim
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sub_assign_scaled_add_assign_and_canonical_serde_regression() {
+        use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+        use ark_std::ops::AddAssign;
+        use ark_test_curves::bls12_381::Fr;
+
+        // 1. SubAssign computes P - Q (not -P + Q)
+        let mut p = SparsePolynomial::from_coefficients_vec(vec![(0, Fr::from(1u64)), (1, Fr::from(2u64))]);
+        let q = SparsePolynomial::from_coefficients_vec(vec![(1, Fr::from(1u64))]);
+        p -= &q;
+        assert_eq!(p.evaluate(&Fr::from(7u64)), Fr::from(8u64));
+
+        // 2. Scaled AddAssign computes P + f * Q (not f * (P + Q)) and drops zero terms when f == 0
+        let mut p2 = SparsePolynomial::from_coefficients_vec(vec![(0, Fr::from(1u64))]);
+        p2.add_assign((Fr::from(2u64), &q));
+        assert_eq!(
+            p2,
+            SparsePolynomial::from_coefficients_vec(vec![(0, Fr::from(1u64)), (1, Fr::from(2u64))])
+        );
+        p2.add_assign((Fr::zero(), &q));
+        assert!(p2.iter().all(|(_, c)| !c.is_zero()));
+
+        // 3. Reject non-canonical unsorted, duplicate, or zero-coefficient deserialization
+        for bad in [
+            vec![(100usize, Fr::from(1u64)), (1usize, Fr::from(1u64))],
+            vec![(1usize, Fr::from(3u64)), (1usize, Fr::from(5u64))],
+            vec![(1usize, Fr::zero())],
+        ] {
+            let mut bytes = Vec::new();
+            bad.serialize_compressed(&mut bytes).unwrap();
+            assert!(SparsePolynomial::<Fr>::deserialize_compressed(&bytes[..]).is_err());
+            assert!(SparsePolynomial::<Fr>::deserialize_compressed_unchecked(&bytes[..]).is_ok());
         }
     }
 }
