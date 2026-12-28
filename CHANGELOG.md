@@ -6,6 +6,7 @@
 - [\#1135](https://github.com/arkworks-rs/algebra/pull/1135) (`ark-ec`) Evaluate the isogeny polynomials of `WBMap` in place with Horner's rule instead of allocating temporary polynomials, and drop the now-unused `ark-poly` dependency of `ark-ec`.
 - (`ark-starkcurve`) Add 252 bit [Stark curve](https://docs.starknet.io/architecture/cryptography/#the_stark_curve).
 - [\#1160](https://github.com/arkworks-rs/algebra/pull/1160) (`ark-ec`) Fix uncompressed deserialization of double-odd curve points returning the negated point for points with odd `e`.
+- (`ark-ec`) Fix `IsogenyMap::apply` returning a point that is not on the codomain curve for the exceptional inputs of the isogeny, i.e. those whose `x`-coordinate is a root of the denominator of either rational function. Such inputs now return the identity point, as required by RFC 9380, Section 6.6.3.
 - [\#971](https://github.com/arkworks-rs/algebra/pull/971) (`ark-ff`) Make serial_batch_inversion_and_mul public.
 - Consolidated logic into `bitreverse_permutation_in_place` and made it public.
 - Remove redundant type constraints from `Pairing::G1Prepared`.
