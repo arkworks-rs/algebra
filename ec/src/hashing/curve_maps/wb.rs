@@ -1,7 +1,7 @@
 use core::marker::PhantomData;
 
 use crate::{models::short_weierstrass::SWCurveConfig, CurveConfig};
-use ark_ff::{batch_inversion, Field};
+use ark_ff::{batch_inversion, Field, Zero};
 
 use crate::{
     hashing::{map_to_curve_hasher::MapToCurve, HashToCurveError},
@@ -51,6 +51,19 @@ where
                     horner(self.x_map_denominator, &x),
                     horner(self.y_map_denominator, &x),
                 ];
+                // The exceptional inputs of the isogeny map are the ones for
+                // which the denominator of either rational function vanishes;
+                // they map to the identity point of the codomain. See RFC 9380,
+                // Section 6.6.3 ("Simplified SWU for AB == 0"), Exceptions.
+                //
+                // `batch_inversion` leaves a zero input as zero rather than
+                // signalling it, so without this check the exceptional inputs
+                // would silently produce `(x_num * 0, y_num * y * 0)`. That is
+                // the identity only for codomains that encode the identity as
+                // `(0, 0)`; otherwise it is a point that is not on the curve.
+                if v.iter().any(|d| d.is_zero()) {
+                    return Ok(Affine::identity());
+                }
                 batch_inversion(&mut v);
                 let img_x = horner(self.x_map_numerator, &x) * v[0];
                 let img_y = (horner(self.y_map_numerator, &x) * y) * v[1];
@@ -139,7 +152,7 @@ mod test {
         },
         models::short_weierstrass::SWCurveConfig,
         short_weierstrass::{Affine, Projective},
-        CurveConfig,
+        AffineRepr, CurveConfig,
     };
     use ark_ff::{field_hashers::DefaultFieldHasher, fields::Fp64, MontBackend, MontFp};
 
@@ -322,6 +335,75 @@ mod test {
 
         const ISOGENY_MAP: super::IsogenyMap<'static, Self::IsogenousCurve, Self> =
             ISOGENY_MAP_TESTWBF127;
+    }
+
+    /// Isogeny map whose `x` rational function has a vanishing denominator at
+    /// the `x`-coordinate of the domain generator, `x = 84`. Only used to
+    /// exercise the exceptional branch of `IsogenyMap::apply`.
+    const EXCEPTIONAL_X_DENOMINATOR_MAP: IsogenyMap<
+        'static,
+        TestSWU127MapToIsogenousCurveConfig,
+        TestWBF127MapToCurveConfig,
+    > = IsogenyMap {
+        x_map_numerator: &[F127_ONE],
+        x_map_denominator: &[MontFp!("-84"), F127_ONE],
+        y_map_numerator: &[F127_ONE],
+        y_map_denominator: &[F127_ONE],
+    };
+
+    /// Same, for the denominator of the `y` rational function.
+    const EXCEPTIONAL_Y_DENOMINATOR_MAP: IsogenyMap<
+        'static,
+        TestSWU127MapToIsogenousCurveConfig,
+        TestWBF127MapToCurveConfig,
+    > = IsogenyMap {
+        x_map_numerator: &[F127_ONE],
+        x_map_denominator: &[F127_ONE],
+        y_map_numerator: &[F127_ONE],
+        y_map_denominator: &[MontFp!("-84"), F127_ONE],
+    };
+
+    /// RFC 9380, Section 6.6.3 ("Simplified SWU for AB == 0"), Exceptions:
+    ///
+    /// > Exceptional cases of iso_map are inputs that cause the denominator of
+    /// > either rational function to evaluate to zero; such cases MUST return
+    /// > the identity point on E.
+    ///
+    /// Note that `SWUMap::map_to_curve` only asserts that its own output is on
+    /// the *isogenous* curve, so that assertion does not cover the codomain.
+    #[test]
+    fn isogeny_map_exceptional_inputs_give_identity() {
+        let domain_point = TestSWU127MapToIsogenousCurveConfig::GENERATOR;
+        assert!(domain_point.is_on_curve());
+
+        for (name, map) in [
+            ("x", &EXCEPTIONAL_X_DENOMINATOR_MAP),
+            ("y", &EXCEPTIONAL_Y_DENOMINATOR_MAP),
+        ] {
+            let image = map.apply(domain_point).unwrap();
+            assert!(
+                image.is_on_curve(),
+                "vanishing {name} denominator gave the off-curve point ({}, {})",
+                image.x,
+                image.y
+            );
+            assert!(
+                image.is_zero(),
+                "vanishing {name} denominator must give the identity point, got ({}, {})",
+                image.x,
+                image.y
+            );
+        }
+
+        // A non-exceptional input is still mapped by the rational functions.
+        let image = EXCEPTIONAL_X_DENOMINATOR_MAP
+            .apply(
+                TestSWU127MapToIsogenousCurveConfig::GENERATOR
+                    .mul_bigint([2])
+                    .into(),
+            )
+            .unwrap();
+        assert!(!image.is_zero());
     }
 
     /// The point of the test is to get a simple WB compatible curve
