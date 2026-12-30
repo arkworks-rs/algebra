@@ -458,9 +458,12 @@ impl<P: CubicExtConfig> From<i8> for CubicExtField<P> {
 }
 
 impl<P: CubicExtConfig> From<bool> for CubicExtField<P> {
-    #[allow(clippy::unconditional_recursion)]
     fn from(other: bool) -> Self {
-        other.into()
+        Self::new(
+            u8::from(other).into(),
+            P::BaseField::ZERO,
+            P::BaseField::ZERO,
+        )
     }
 }
 
@@ -746,6 +749,14 @@ mod cube_ext_tests {
                 Fq6::from_base_prime_field_elems(random_coeffs).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn test_from_bool() {
+        assert_eq!(Fq3::from(true), Fq3::one());
+        assert_eq!(Fq3::from(false), Fq3::zero());
+        assert_eq!(Fq6::from(true), Fq6::one());
+        assert_eq!(Fq6::from(false), Fq6::zero());
     }
 
     #[test]
