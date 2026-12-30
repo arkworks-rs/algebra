@@ -228,6 +228,34 @@ fn biginteger_conversion_test<B: BigInteger>() {
 }
 
 // Wrapper test function for BigInteger
+fn biginteger_wnaf_test<B: BigInteger>() {
+    use num_bigint::BigInt;
+
+    let mut rng = ark_std::test_rng();
+    let all_ones = B::from_bits_le(&ark_std::vec![true; 64 * B::NUM_LIMBS]);
+    let mut inputs = ark_std::vec![B::from(0u64), B::from(1u64), all_ones];
+    // Just below the largest value, adding a negated digit carries past the top limb.
+    for i in 1..64u64 {
+        let mut a = all_ones;
+        a.sub_with_borrow(&B::from(i));
+        inputs.push(a);
+    }
+    inputs.extend((0..100).map(|_| B::rand(&mut rng)));
+
+    for a in inputs {
+        let expected: BigUint = a.into();
+        let expected = BigInt::from(expected);
+        for w in 2..16 {
+            let wnaf = a.find_wnaf(w).unwrap();
+            let value = wnaf
+                .iter()
+                .rev()
+                .fold(BigInt::from(0), |acc, digit| acc * 2 + digit);
+            assert_eq!(value, expected, "w = {w}");
+        }
+    }
+}
+
 fn test_biginteger<B: BigInteger>(max: B, zero: B) {
     let mut rng = ark_std::test_rng();
     let a: B = UniformRand::rand(&mut rng);
@@ -238,6 +266,7 @@ fn test_biginteger<B: BigInteger>(max: B, zero: B) {
     biginteger_bitwise_ops_test::<B>();
     biginteger_shr::<B>();
     biginteger_shl::<B>();
+    biginteger_wnaf_test::<B>();
 }
 
 #[test]
