@@ -1340,18 +1340,24 @@ pub trait BigInteger:
 
             while !e.is_zero() {
                 let z: i64;
+                let mut carry = false;
                 if e.is_odd() {
                     z = signed_mod_reduction(e.as_ref()[0], 1 << w);
                     if z >= 0 {
                         e.sub_with_borrow(&Self::from(z as u64));
                     } else {
-                        e.add_with_carry(&Self::from((-z) as u64));
+                        carry = e.add_with_carry(&Self::from((-z) as u64));
                     }
                 } else {
                     z = 0;
                 }
                 res.push(z);
                 e.div2();
+                // Adding `-z` can carry past the top limb. After halving, that
+                // carry is the top bit of `e`.
+                if carry {
+                    e.as_mut()[Self::NUM_LIMBS - 1] |= 1 << 63;
+                }
             }
 
             Some(res)
