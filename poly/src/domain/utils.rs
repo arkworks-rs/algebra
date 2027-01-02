@@ -9,24 +9,84 @@ use rayon::prelude::*;
 #[cfg(feature = "parallel")]
 const MIN_PARALLEL_CHUNK_SIZE: usize = 1 << 7;
 
-#[inline]
-pub(crate) fn bitreverse(mut n: u32, l: u32) -> u32 {
-    let mut r = 0;
-    for _ in 0..l {
-        r = (r << 1) | (n & 1);
-        n >>= 1;
+const REV4: [usize; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+
+/// Cache-blocked in-place bit-reversal permutation (4-bit top/bottom decomposition).
+/// Groups swaps into 16x16 tiles for each reversed middle-bit pair `(b, rev(b))` so
+/// active rows stay inside L1 cache and DTLB without allocating or requiring `T: Copy`.
+#[inline(never)]
+fn bitreverse_permutation_blocked<T>(a: &mut [T], width: u32) {
+    let n = a.len();
+    let w = width as usize;
+    let hi_shift = w - 4;
+    let mid_bits = width - 8;
+    let mid_len = 1usize << mid_bits;
+    let mid_shift = 32 - mid_bits;
+    let mask = n - 1;
+    for b in 0..mid_len {
+        let rb = ((b as u32).reverse_bits() >> mid_shift) as usize;
+        if b > rb {
+            continue;
+        }
+        let b_off = b << 4;
+        let rb_off = rb << 4;
+        if b < rb {
+            for (a_idx, &ra) in REV4.iter().enumerate() {
+                let base_i = (a_idx << hi_shift) | b_off;
+                let base_j_low = rb_off | ra;
+                for (c_idx, &rc) in REV4.iter().enumerate() {
+                    a.swap(
+                        (base_i | c_idx) & mask,
+                        ((rc << hi_shift) | base_j_low) & mask,
+                    );
+                }
+            }
+        } else {
+            for (a_idx, &ra) in REV4.iter().enumerate() {
+                let base_i = (a_idx << hi_shift) | b_off;
+                let base_j_low = b_off | ra;
+                for (c_idx, &rc) in REV4.iter().enumerate() {
+                    if a_idx < rc {
+                        a.swap(
+                            (base_i | c_idx) & mask,
+                            ((rc << hi_shift) | base_j_low) & mask,
+                        );
+                    }
+                }
+            }
+        }
     }
-    r
 }
 
 #[inline]
 pub fn bitreverse_permutation_in_place<T>(a: &mut [T], width: u32) {
-    // swapping in place (from Storer's book)
+    if width <= 1 || a.len() <= 2 {
+        return;
+    }
     let n = a.len();
-    for k in 0..n {
-        let rk = bitreverse(k as u32, width) as usize;
-        if k < rk {
-            a.swap(k, rk);
+    if (10..=32).contains(&width)
+        && (width as usize) < usize::BITS as usize
+        && n == (1usize << width)
+    {
+        bitreverse_permutation_blocked(a, width);
+        return;
+    }
+
+    if width <= 8 {
+        let shift = 8 - width;
+        for k in 0..n {
+            let rk = ((REV4[k & 0xf] << 4) | REV4[(k >> 4) & 0xf]) >> shift;
+            if k < rk {
+                a.swap(k, rk);
+            }
+        }
+    } else {
+        let shift = 32 - width;
+        for k in 0..n {
+            let rk = ((k as u32).reverse_bits() >> shift) as usize;
+            if k < rk {
+                a.swap(k, rk);
+            }
         }
     }
 }

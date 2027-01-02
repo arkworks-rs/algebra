@@ -624,4 +624,176 @@ mod tests {
             Some(16)
         );
     }
+
+    #[test]
+    fn test_bitreverse_permutation_across_widths() {
+        use crate::domain::utils::bitreverse_permutation_in_place;
+        use ark_std::{boxed::Box, vec::Vec};
+
+        fn ref_bitreverse(mut n: u32, l: u32) -> u32 {
+            let mut r = 0;
+            for _ in 0..l {
+                r = (r << 1) | (n & 1);
+                n >>= 1;
+            }
+            r
+        }
+
+        // Check widths 0..=13 (covers early exit, REV4 nibble path, width=9 fallback,
+        // and 16x16 cache-blocked COBRA tiles including diagonal b==rb and off-diagonal b!=rb).
+        for width in 0u32..=13 {
+            let n = 1usize << width;
+            let orig: Vec<usize> = (0..n).collect();
+            let mut actual = orig.clone();
+            bitreverse_permutation_in_place(&mut actual, width);
+            for (k, &v) in actual.iter().enumerate() {
+                let rk = ref_bitreverse(k as u32, width) as usize;
+                assert_eq!(v, orig[rk], "bitrev mismatch at width={width} k={k}");
+            }
+            // Involution property.
+            bitreverse_permutation_in_place(&mut actual, width);
+            assert_eq!(actual, orig, "involution failed at width={width}");
+        }
+
+        // Non-power-of-two slice length with width >= 10 hits the safe fallback.
+        let mut non_pow2: Vec<usize> = (0..1025).collect();
+        let mut expected = non_pow2.clone();
+        for k in 0..expected.len() {
+            let rk = ref_bitreverse(k as u32, 10) as usize;
+            if k < rk {
+                expected.swap(k, rk);
+            }
+        }
+        bitreverse_permutation_in_place(&mut non_pow2, 10);
+        assert_eq!(non_pow2, expected);
+
+        // Non-Copy element type verifies the public generic bound `T` is preserved.
+        let mut boxed: Vec<Box<usize>> = (0..1024).map(Box::new).collect();
+        bitreverse_permutation_in_place(&mut boxed, 10);
+        for (k, v) in boxed.iter().enumerate() {
+            assert_eq!(**v, ref_bitreverse(k as u32, 10) as usize);
+        }
+    }
+
+    #[test]
+    fn test_fft_ifft_across_cache_block_boundaries() {
+        use ark_std::vec::Vec;
+        use ark_test_curves::bls12_381::G1Projective;
+
+        // Independent textbook Cooley-Tukey reference (bit-by-bit reversal + plain loop).
+        fn ref_radix2_fft(a: &mut [Fr], omega: Fr, log_n: u32) {
+            let n = a.len();
+            for k in 0..n {
+                let mut x = k;
+                let mut rk = 0usize;
+                for _ in 0..log_n {
+                    rk = (rk << 1) | (x & 1);
+                    x >>= 1;
+                }
+                if k < rk {
+                    a.swap(k, rk);
+                }
+            }
+            let mut m = 1usize;
+            for _ in 0..log_n {
+                let w_m = omega.pow([(n / (2 * m)) as u64]);
+                let mut k = 0;
+                while k < n {
+                    let mut w = Fr::one();
+                    for j in 0..m {
+                        let t = a[k + j + m] * w;
+                        let u = a[k + j];
+                        a[k + j] = u + t;
+                        a[k + j + m] = u - t;
+                        w *= w_m;
+                    }
+                    k += 2 * m;
+                }
+                m *= 2;
+            }
+        }
+
+        let rng = &mut test_rng();
+
+        // Sizes covering gap=1 (2), fused gap=2&1 (4), gap=4 (8), sub-FFT (<=512),
+        // above SUB_FFT_SIZE (1024, 2048), L2_BLOCK_SIZE (4096), and above (8192).
+        for log_n in [0u32, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13] {
+            let n = 1usize << log_n;
+            let domain = Radix2EvaluationDomain::<Fr>::new(n).unwrap();
+            let orig: Vec<Fr> = (0..n).map(|_| Fr::rand(rng)).collect();
+
+            let mut expected = orig.clone();
+            ref_radix2_fft(&mut expected, domain.group_gen, log_n);
+
+            let mut actual = orig.clone();
+            domain.fft_in_place(&mut actual);
+            assert_eq!(actual, expected, "fft mismatch at log_n={log_n}");
+
+            domain.ifft_in_place(&mut actual);
+            assert_eq!(actual, orig, "ifft roundtrip mismatch at log_n={log_n}");
+        }
+
+        // Coset FFT/IFFT across block boundaries.
+        for log_n in [1u32, 2, 3, 9, 10, 12, 13] {
+            let n = 1usize << log_n;
+            let domain = Radix2EvaluationDomain::<Fr>::new_coset(n, Fr::GENERATOR).unwrap();
+            let orig: Vec<Fr> = (0..n).map(|_| Fr::rand(rng)).collect();
+            let mut expected = orig.clone();
+            let mut cur = Fr::one();
+            for c in &mut expected {
+                *c *= cur;
+                cur *= Fr::GENERATOR;
+            }
+            ref_radix2_fft(&mut expected, domain.group_gen, log_n);
+
+            let mut actual = orig.clone();
+            domain.fft_in_place(&mut actual);
+            assert_eq!(actual, expected, "coset fft mismatch at log_n={log_n}");
+            domain.ifft_in_place(&mut actual);
+            assert_eq!(actual, orig, "coset ifft mismatch at log_n={log_n}");
+        }
+
+        // Degree-aware FFT exercising oi_helper with start_gap = 2, 4, 8, 16, 512, 1024, 4096.
+        for &(log_d, log_n) in &[
+            (1u32, 2u32), // start_gap = 2, len = 4
+            (2, 3),       // start_gap = 2, len = 8
+            (1, 3),       // start_gap = 4, len = 8
+            (7, 9),       // start_gap = 4, len = 512
+            (6, 9),       // start_gap = 8, len = 512
+            (8, 10),      // start_gap = 4, len = 1024
+            (3, 12),      // start_gap = 512, len = 4096
+            (2, 12),      // start_gap = 1024, len = 4096
+            (0, 12),      // start_gap = 4096 == len
+        ] {
+            let d = 1usize << log_d;
+            let n = 1usize << log_n;
+            let domain = Radix2EvaluationDomain::<Fr>::new(n).unwrap();
+            let coeffs: Vec<Fr> = (0..d).map(|_| Fr::rand(rng)).collect();
+
+            let mut expected = coeffs.clone();
+            expected.resize(n, Fr::zero());
+            ref_radix2_fft(&mut expected, domain.group_gen, log_n);
+
+            let mut actual = coeffs;
+            domain.degree_aware_fft_in_place(&mut actual);
+            assert_eq!(
+                actual, expected,
+                "degree_aware_fft mismatch at log_d={log_d} log_n={log_n}"
+            );
+        }
+
+        // Non-field DomainCoeff<Fr> (G1Projective) across small/medium sizes.
+        for log_n in [1u32, 2, 3, 4, 8] {
+            let n = 1usize << log_n;
+            let domain = Radix2EvaluationDomain::<Fr>::new(n).unwrap();
+            let orig: Vec<G1Projective> = (0..n).map(|_| G1Projective::rand(rng)).collect();
+            let mut buf = orig.clone();
+            domain.fft_in_place(&mut buf);
+            domain.ifft_in_place(&mut buf);
+            assert_eq!(
+                buf, orig,
+                "G1Projective roundtrip mismatch at log_n={log_n}"
+            );
+        }
+    }
 }
