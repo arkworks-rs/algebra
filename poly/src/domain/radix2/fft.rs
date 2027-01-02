@@ -3,11 +3,13 @@
 
 use crate::domain::{
     radix2::{fft, EvaluationDomain, Radix2EvaluationDomain},
-    utils::compute_powers_serial,
+    utils::{bitreverse_permutation_in_place, compute_powers_serial},
     DomainCoeff,
 };
 use ark_ff::FftField;
-use ark_std::{cfg_chunks_mut, cfg_into_iter, cfg_iter, cfg_iter_mut, vec, vec::*};
+use ark_std::vec::*;
+#[cfg(feature = "parallel")]
+use ark_std::{cfg_iter, cfg_iter_mut, vec};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -209,156 +211,505 @@ impl<F: FftField> Radix2EvaluationDomain<F> {
         *hi = neg;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_butterfly<T: DomainCoeff<F>, G: Fn(((&mut T, &mut T), &F)) + Copy + Sync + Send>(
+    #[inline(always)]
+    fn butterfly_fn_identity<T: DomainCoeff<F>>(lo: &mut T, hi: &mut T) {
+        let mut neg = *lo;
+        neg -= *hi;
+        *lo += *hi;
+        *hi = neg;
+    }
+
+    /// Runs one butterfly stage on a single chunk of length `2 * gap`, skipping
+    /// the identity-twiddle multiplication at `j == 0` (`roots[0] == 1`).
+    #[inline(always)]
+    fn apply_stage<T: DomainCoeff<F>, G: Fn(((&mut T, &mut T), &F)) + Copy + Sync + Send>(
         g: G,
-        xi: &mut [T],
+        cxi: &mut [T],
         roots: &[F],
         step: usize,
-        chunk_size: usize,
-        num_chunks: usize,
-        max_threads: usize,
         gap: usize,
+        #[cfg(feature = "parallel")] max_threads: usize,
     ) {
-        if xi.len() <= MIN_INPUT_SIZE_FOR_PARALLELIZATION {
-            xi.chunks_mut(chunk_size).for_each(|cxi| {
-                let (lo, hi) = cxi.split_at_mut(gap);
-                lo.iter_mut()
-                    .zip(hi)
-                    .zip(roots.iter().step_by(step))
+        let (lo, hi) = cxi.split_at_mut(gap);
+        Self::butterfly_fn_identity(&mut lo[0], &mut hi[0]);
+        if gap <= 1 {
+            return;
+        }
+        #[cfg(feature = "parallel")]
+        if gap > MIN_GAP_SIZE_FOR_PARALLELIZATION && max_threads > 1 {
+            if step == 1 {
+                cfg_iter_mut!(lo[1..])
+                    .zip(&mut hi[1..])
+                    .zip(&roots[1..gap])
                     .for_each(g);
-            });
+            } else {
+                cfg_iter_mut!(lo[1..])
+                    .zip(&mut hi[1..])
+                    .zip(cfg_iter!(roots[step..]).step_by(step))
+                    .for_each(g);
+            }
+            return;
+        }
+        if step == 1 {
+            lo[1..]
+                .iter_mut()
+                .zip(&mut hi[1..])
+                .zip(&roots[1..gap])
+                .for_each(g);
         } else {
-            cfg_chunks_mut!(xi, chunk_size).for_each(|cxi| {
-                let (lo, hi) = cxi.split_at_mut(gap);
-                // If the chunk is sufficiently big that parallelism helps,
-                // we parallelize the butterfly operation within the chunk.
-
-                if gap > MIN_GAP_SIZE_FOR_PARALLELIZATION && num_chunks < max_threads {
-                    cfg_iter_mut!(lo)
-                        .zip(hi)
-                        .zip(cfg_iter!(roots).step_by(step))
-                        .for_each(g);
-                } else {
-                    lo.iter_mut()
-                        .zip(hi)
-                        .zip(roots.iter().step_by(step))
-                        .for_each(g);
-                }
-            });
+            lo[1..]
+                .iter_mut()
+                .zip(&mut hi[1..])
+                .zip(roots[step..].iter().step_by(step))
+                .for_each(g);
         }
     }
 
-    fn io_helper<T: DomainCoeff<F>>(&self, xi: &mut [T], root: F) {
-        let mut roots = self.roots_of_unity(root);
-        let mut step = 1;
-        let mut first = true;
-
-        #[cfg(feature = "parallel")]
-        let max_threads = rayon::current_num_threads();
-        #[cfg(not(feature = "parallel"))]
-        let max_threads = 1;
-
-        let mut gap = xi.len() / 2;
-        while gap > 0 {
-            // each butterfly cluster uses 2*gap positions
-            let chunk_size = 2 * gap;
-            let num_chunks = xi.len() / chunk_size;
-
-            // Only compact roots to achieve cache locality/compactness if
-            // the roots lookup is done a significant amount of times
-            // Which also implies a large lookup stride.
-            if num_chunks >= MIN_NUM_CHUNKS_FOR_COMPACTION {
-                if !first {
-                    roots = cfg_into_iter!(roots).step_by(step * 2).collect();
-                }
-                step = 1;
-                roots.shrink_to_fit();
-            } else {
-                step = num_chunks;
+    /// Builds a flat stage-packed root table for an L1 sub-FFT of length `block_size`.
+    /// For each stage `gap = 2, 4, 8, ..., block_size / 2`, its `gap` roots sit
+    /// contiguously at `table[gap..2 * gap]` (`table[gap + j] = w_{2*gap}^j`), so
+    /// every sub-FFT stage iterates with unit stride and zero `StepBy` overhead.
+    fn build_stage_roots(roots_cache: &[F], block_size: usize) -> Vec<F> {
+        let mut table = Vec::with_capacity(block_size);
+        if block_size < 2 {
+            return table;
+        }
+        // Indices 0 and 1 are unused sentinel slots so stage `gap` lives at `table[gap..2*gap]`.
+        table.push(F::one());
+        table.push(F::one());
+        let mut gap = 2usize;
+        while gap < block_size {
+            let stride = roots_cache.len() / gap;
+            for j in 0..gap {
+                table.push(roots_cache[j * stride]);
             }
-            first = false;
+            gap *= 2;
+        }
+        table
+    }
 
-            Self::apply_butterfly(
-                Self::butterfly_fn_io,
-                xi,
-                &roots,
-                step,
-                chunk_size,
-                num_chunks,
-                max_threads,
-                gap,
-            );
+    /// Fused DIF stages `gap == 2` and `gap == 1` over 4-element chunks.
+    #[inline]
+    fn io_fused_gap2_gap1<T: DomainCoeff<F>>(xi: &mut [T], w4: F) {
+        for c in xi.as_chunks_mut::<4>().0 {
+            let x0 = c[0];
+            let x1 = c[1];
+            let x2 = c[2];
+            let x3 = c[3];
 
+            let mut a0 = x0;
+            a0 += x2;
+            let mut a2 = x0;
+            a2 -= x2;
+
+            let mut a1 = x1;
+            a1 += x3;
+            let mut a3 = x1;
+            a3 -= x3;
+            a3 *= w4;
+
+            let mut y0 = a0;
+            y0 += a1;
+            let mut y1 = a0;
+            y1 -= a1;
+
+            let mut y2 = a2;
+            y2 += a3;
+            let mut y3 = a2;
+            y3 -= a3;
+
+            c[0] = y0;
+            c[1] = y1;
+            c[2] = y2;
+            c[3] = y3;
+        }
+    }
+
+    /// Specialized DIF `gap == 4` stage with 3 loop-invariant twiddles `(w8_1, w8_2, w8_3)`.
+    #[inline]
+    fn io_gap4<T: DomainCoeff<F>>(xi: &mut [T], w1: F, w2: F, w3: F) {
+        for c in xi.as_chunks_mut::<8>().0 {
+            let (lo, hi) = c.split_at_mut(4);
+            Self::butterfly_fn_identity(&mut lo[0], &mut hi[0]);
+            Self::butterfly_fn_io(((&mut lo[1], &mut hi[1]), &w1));
+            Self::butterfly_fn_io(((&mut lo[2], &mut hi[2]), &w2));
+            Self::butterfly_fn_io(((&mut lo[3], &mut hi[3]), &w3));
+        }
+    }
+
+    /// Depth-first DIF sub-FFT for an L1-sized chunk using stage-packed roots.
+    fn io_sub_fft<T: DomainCoeff<F>>(chunk: &mut [T], stage_roots: &[F]) {
+        let mut gap = chunk.len() / 2;
+        while gap >= 8 {
+            let roots = &stage_roots[gap..2 * gap];
+            for cxi in chunk.chunks_exact_mut(2 * gap) {
+                let (lo, hi) = cxi.split_at_mut(gap);
+                Self::butterfly_fn_identity(&mut lo[0], &mut hi[0]);
+                lo[1..]
+                    .iter_mut()
+                    .zip(&mut hi[1..])
+                    .zip(&roots[1..])
+                    .for_each(Self::butterfly_fn_io);
+            }
             gap /= 2;
         }
+        if gap == 4 {
+            Self::io_gap4(chunk, stage_roots[5], stage_roots[6], stage_roots[7]);
+            gap = 2;
+        }
+        if gap == 2 {
+            Self::io_fused_gap2_gap1(chunk, stage_roots[3]);
+        } else if gap == 1 {
+            let (lo, hi) = chunk.split_at_mut(1);
+            Self::butterfly_fn_identity(&mut lo[0], &mut hi[0]);
+        }
     }
 
-    fn oi_helper<T: DomainCoeff<F>>(&self, xi: &mut [T], root: F, start_gap: usize) {
-        let roots_cache = self.roots_of_unity(root);
+    /// Fused DIT stages `gap == 1` and `gap == 2` over 4-element chunks.
+    #[inline]
+    fn oi_fused_gap1_gap2<T: DomainCoeff<F>>(xi: &mut [T], w4: F) {
+        for c in xi.as_chunks_mut::<4>().0 {
+            let x0 = c[0];
+            let x1 = c[1];
+            let x2 = c[2];
+            let x3 = c[3];
 
-        // The `cmp::min` is only necessary for the case where
-        // `MIN_NUM_CHUNKS_FOR_COMPACTION = 1`. Else, notice that we compact
-        // the roots cache by a stride of at least `MIN_NUM_CHUNKS_FOR_COMPACTION`.
+            let mut a0 = x0;
+            a0 += x1;
+            let mut a1 = x0;
+            a1 -= x1;
 
-        let compaction_max_size = core::cmp::min(
-            roots_cache.len() / 2,
-            roots_cache.len() / MIN_NUM_CHUNKS_FOR_COMPACTION,
-        );
-        let mut compacted_roots = vec![F::default(); compaction_max_size];
+            let mut a2 = x2;
+            a2 += x3;
+            let mut a3 = x2;
+            a3 -= x3;
+            a3 *= w4;
 
-        #[cfg(feature = "parallel")]
-        let max_threads = rayon::current_num_threads();
-        #[cfg(not(feature = "parallel"))]
-        let max_threads = 1;
+            let mut y0 = a0;
+            y0 += a2;
+            let mut y2 = a0;
+            y2 -= a2;
 
+            let mut y1 = a1;
+            y1 += a3;
+            let mut y3 = a1;
+            y3 -= a3;
+
+            c[0] = y0;
+            c[1] = y1;
+            c[2] = y2;
+            c[3] = y3;
+        }
+    }
+
+    /// Specialized DIT `gap == 4` stage with 3 loop-invariant twiddles `(w8_1, w8_2, w8_3)`.
+    #[inline]
+    fn oi_gap4<T: DomainCoeff<F>>(xi: &mut [T], w1: F, w2: F, w3: F) {
+        for c in xi.as_chunks_mut::<8>().0 {
+            let (lo, hi) = c.split_at_mut(4);
+            Self::butterfly_fn_identity(&mut lo[0], &mut hi[0]);
+            Self::butterfly_fn_oi(((&mut lo[1], &mut hi[1]), &w1));
+            Self::butterfly_fn_oi(((&mut lo[2], &mut hi[2]), &w2));
+            Self::butterfly_fn_oi(((&mut lo[3], &mut hi[3]), &w3));
+        }
+    }
+
+    /// Depth-first DIT sub-FFT for an L1-sized chunk using stage-packed roots.
+    fn oi_sub_fft<T: DomainCoeff<F>>(chunk: &mut [T], stage_roots: &[F], start_gap: usize) {
+        let len = chunk.len();
         let mut gap = start_gap;
-        while gap < xi.len() {
-            // each butterfly cluster uses 2*gap positions
-            let chunk_size = 2 * gap;
-            let num_chunks = xi.len() / chunk_size;
-
-            // Only compact roots to achieve cache locality/compactness if
-            // the roots lookup is done a significant amount of times
-            // Which also implies a large lookup stride.
-            let (roots, step) = if num_chunks >= MIN_NUM_CHUNKS_FOR_COMPACTION && gap < xi.len() / 2
-            {
-                cfg_iter!(roots_cache)
-                    .step_by(num_chunks)
-                    .zip(&mut compacted_roots[..gap])
-                    .for_each(|(b, a)| *a = *b);
-
-                (&compacted_roots[..gap], 1)
+        if gap == 1 {
+            if len >= 4 {
+                Self::oi_fused_gap1_gap2(chunk, stage_roots[3]);
+                gap = 4;
+            } else if len == 2 {
+                let (lo, hi) = chunk.split_at_mut(1);
+                Self::butterfly_fn_identity(&mut lo[0], &mut hi[0]);
+                return;
             } else {
-                (&roots_cache[..], num_chunks)
-            };
-
-            Self::apply_butterfly(
-                Self::butterfly_fn_oi,
-                xi,
-                roots,
-                step,
-                chunk_size,
-                num_chunks,
-                max_threads,
-                gap,
-            );
-
+                return;
+            }
+        }
+        if gap == 4 && len >= 8 {
+            Self::oi_gap4(chunk, stage_roots[5], stage_roots[6], stage_roots[7]);
+            gap = 8;
+        }
+        while gap < len {
+            let roots = &stage_roots[gap..2 * gap];
+            for cxi in chunk.chunks_exact_mut(2 * gap) {
+                let (lo, hi) = cxi.split_at_mut(gap);
+                Self::butterfly_fn_identity(&mut lo[0], &mut hi[0]);
+                lo[1..]
+                    .iter_mut()
+                    .zip(&mut hi[1..])
+                    .zip(&roots[1..])
+                    .for_each(Self::butterfly_fn_oi);
+            }
             gap *= 2;
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn io_recursive<T: DomainCoeff<F>>(
+        xi: &mut [T],
+        roots: &[F],
+        step: usize,
+        l2_roots: &[F],
+        stage_roots: &[F],
+        #[cfg(feature = "parallel")] max_threads: usize,
+    ) {
+        let len = xi.len();
+        if len <= SUB_FFT_SIZE {
+            Self::io_sub_fft(xi, stage_roots);
+            return;
+        }
+        let (active_roots, active_step) = if len <= L2_BLOCK_SIZE && !l2_roots.is_empty() {
+            (l2_roots, L2_BLOCK_SIZE / len)
+        } else {
+            (roots, step)
+        };
+        let gap = len / 2;
+        Self::apply_stage(
+            Self::butterfly_fn_io,
+            xi,
+            active_roots,
+            active_step,
+            gap,
+            #[cfg(feature = "parallel")]
+            max_threads,
+        );
+        let (lo, hi) = xi.split_at_mut(gap);
+        let next_step = active_step * 2;
+        #[cfg(feature = "parallel")]
+        if gap >= MIN_INPUT_SIZE_FOR_PARALLELIZATION {
+            let child_threads = max_threads / 2;
+            rayon::join(
+                || {
+                    Self::io_recursive(
+                        lo,
+                        active_roots,
+                        next_step,
+                        l2_roots,
+                        stage_roots,
+                        child_threads,
+                    )
+                },
+                || {
+                    Self::io_recursive(
+                        hi,
+                        active_roots,
+                        next_step,
+                        l2_roots,
+                        stage_roots,
+                        max_threads - child_threads,
+                    )
+                },
+            );
+            return;
+        }
+        Self::io_recursive(
+            lo,
+            active_roots,
+            next_step,
+            l2_roots,
+            stage_roots,
+            #[cfg(feature = "parallel")]
+            1,
+        );
+        Self::io_recursive(
+            hi,
+            active_roots,
+            next_step,
+            l2_roots,
+            stage_roots,
+            #[cfg(feature = "parallel")]
+            1,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn oi_recursive<T: DomainCoeff<F>>(
+        xi: &mut [T],
+        roots: &[F],
+        step: usize,
+        l2_roots: &[F],
+        stage_roots: &[F],
+        start_gap: usize,
+        #[cfg(feature = "parallel")] max_threads: usize,
+    ) {
+        let len = xi.len();
+        if start_gap >= len {
+            return;
+        }
+        if len <= SUB_FFT_SIZE {
+            Self::oi_sub_fft(xi, stage_roots, start_gap);
+            return;
+        }
+        let (active_roots, active_step) = if len <= L2_BLOCK_SIZE && !l2_roots.is_empty() {
+            (l2_roots, L2_BLOCK_SIZE / len)
+        } else {
+            (roots, step)
+        };
+        let gap = len / 2;
+        if start_gap < gap {
+            let (lo, hi) = xi.split_at_mut(gap);
+            let next_step = active_step * 2;
+            #[cfg(feature = "parallel")]
+            if gap >= MIN_INPUT_SIZE_FOR_PARALLELIZATION {
+                let child_threads = max_threads / 2;
+                rayon::join(
+                    || {
+                        Self::oi_recursive(
+                            lo,
+                            active_roots,
+                            next_step,
+                            l2_roots,
+                            stage_roots,
+                            start_gap,
+                            child_threads,
+                        )
+                    },
+                    || {
+                        Self::oi_recursive(
+                            hi,
+                            active_roots,
+                            next_step,
+                            l2_roots,
+                            stage_roots,
+                            start_gap,
+                            max_threads - child_threads,
+                        )
+                    },
+                );
+            } else {
+                Self::oi_recursive(
+                    lo,
+                    active_roots,
+                    next_step,
+                    l2_roots,
+                    stage_roots,
+                    start_gap,
+                    1,
+                );
+                Self::oi_recursive(
+                    hi,
+                    active_roots,
+                    next_step,
+                    l2_roots,
+                    stage_roots,
+                    start_gap,
+                    1,
+                );
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                Self::oi_recursive(
+                    lo,
+                    active_roots,
+                    next_step,
+                    l2_roots,
+                    stage_roots,
+                    start_gap,
+                );
+                Self::oi_recursive(
+                    hi,
+                    active_roots,
+                    next_step,
+                    l2_roots,
+                    stage_roots,
+                    start_gap,
+                );
+            }
+        }
+        Self::apply_stage(
+            Self::butterfly_fn_oi,
+            xi,
+            active_roots,
+            active_step,
+            gap,
+            #[cfg(feature = "parallel")]
+            max_threads,
+        );
+    }
+
+    fn build_l2_roots(roots_cache: &[F], len: usize) -> Vec<F> {
+        if len <= L2_BLOCK_SIZE {
+            return Vec::new();
+        }
+        let half = L2_BLOCK_SIZE / 2;
+        let stride = roots_cache.len() / half;
+        let mut l2 = Vec::with_capacity(half);
+        for j in 0..half {
+            l2.push(roots_cache[j * stride]);
+        }
+        l2
+    }
+
+    fn io_helper<T: DomainCoeff<F>>(&self, xi: &mut [T], root: F) {
+        if xi.len() <= 1 {
+            return;
+        }
+        let roots = self.roots_of_unity(root);
+        let block_size = xi.len().min(SUB_FFT_SIZE);
+        let stage_roots = Self::build_stage_roots(&roots, block_size);
+        let l2_roots = Self::build_l2_roots(&roots, xi.len());
+
+        Self::io_recursive(
+            xi,
+            &roots,
+            1,
+            &l2_roots,
+            &stage_roots,
+            #[cfg(feature = "parallel")]
+            rayon::current_num_threads(),
+        );
+    }
+
+    fn oi_helper<T: DomainCoeff<F>>(&self, xi: &mut [T], root: F, start_gap: usize) {
+        if xi.len() <= 1 || start_gap >= xi.len() {
+            return;
+        }
+        let roots = self.roots_of_unity(root);
+        let block_size = xi.len().min(SUB_FFT_SIZE);
+        let stage_roots = if start_gap < block_size {
+            Self::build_stage_roots(&roots, block_size)
+        } else {
+            Vec::new()
+        };
+        let l2_roots = if start_gap < L2_BLOCK_SIZE {
+            Self::build_l2_roots(&roots, xi.len())
+        } else {
+            Vec::new()
+        };
+
+        Self::oi_recursive(
+            xi,
+            &roots,
+            1,
+            &l2_roots,
+            &stage_roots,
+            start_gap,
+            #[cfg(feature = "parallel")]
+            rayon::current_num_threads(),
+        );
+    }
 }
 
-/// The minimum number of chunks at which root compaction
-/// is beneficial.
-const MIN_NUM_CHUNKS_FOR_COMPACTION: usize = 1 << 7;
+/// Depth-first L1-cache-blocked sub-FFT size (512 elements = 16 KiB for 32-byte Fr,
+/// plus <= 16 KiB for stage-packed roots, fitting in L1d).
+const SUB_FFT_SIZE: usize = 1 << 9;
+
+/// L2-resident root-table switch size (4096 elements -> 2048 roots = 64 KiB for Fr).
+const L2_BLOCK_SIZE: usize = 1 << 12;
 
 /// The minimum size of a chunk at which parallelization of `butterfly`s is
 /// beneficial. This value was chosen empirically.
+#[cfg(feature = "parallel")]
 const MIN_GAP_SIZE_FOR_PARALLELIZATION: usize = 1 << 10;
 
 /// The minimum size of a chunk at which parallelization of `butterfly`s is
 /// beneficial. This value was chosen empirically.
+#[cfg(feature = "parallel")]
 const MIN_INPUT_SIZE_FOR_PARALLELIZATION: usize = 1 << 10;
 
 // minimum size at which to parallelize.
@@ -371,6 +722,10 @@ const fn bitrev(a: u64, log_len: u32) -> u64 {
 }
 
 fn derange<T>(xi: &mut [T], log_len: u32) {
+    if log_len <= 32 {
+        bitreverse_permutation_in_place(xi, log_len);
+        return;
+    }
     for idx in 1..(xi.len() as u64 - 1) {
         let ridx = bitrev(idx, log_len);
         if idx < ridx {
